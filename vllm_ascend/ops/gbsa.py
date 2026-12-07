@@ -123,15 +123,8 @@ def generic_block_sparse_attention(
         generic_block_sparse_attention as cann_gbsa,
     )
 
-    has_out_op = out is not None and hasattr(
-        torch.ops._C_ascend, "npu_generic_block_sparse_attention_out"
-    )
-    op = (
-        torch.ops._C_ascend.npu_generic_block_sparse_attention_out
-        if has_out_op
-        else cann_gbsa
-    )
-    output_args = (out,) if has_out_op else ()
+    op = cann_gbsa if out is None else torch.ops._C_ascend.npu_generic_block_sparse_attention_out
+    output_args = () if out is None else (out,)
     result = op(
         q,
         k,
@@ -166,12 +159,7 @@ def generic_block_sparse_attention(
         is_consistent_topk=is_consistent_topk,
         attention_out_dtype=attention_out_dtype,
     )
-    if has_out_op:
-        return (out, result)
-    if out is not None:
-        out.copy_(result[0])
-        return (out, result[1])
-    return result
+    return result if out is None else (out, result)
 
 
 __all__ = [
