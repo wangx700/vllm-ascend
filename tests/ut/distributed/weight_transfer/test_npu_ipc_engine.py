@@ -41,11 +41,16 @@ import sys
 import types
 import weakref
 from dataclasses import replace
+from datetime import timedelta
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from requests import HTTPError
 from vllm.distributed.weight_transfer.base import WeightTransferEngine
+from vllm.distributed.weight_transfer.clients import HTTPVLLMWeightSyncClient
 
 from vllm_ascend.distributed.weight_transfer import npu_ipc_engine
 from vllm_ascend.distributed.weight_transfer.npu_ipc_engine import (
@@ -313,6 +318,65 @@ def test_packed_sender_waits_before_reusing_each_chunk(is_sender):
         assert payload["shapes"] == [[4]]
         assert payload["tensor_sizes"] == [16]
         assert payload["ipc_handles"] == {"node-0": (i,)}
+
+
+def _http_failure_rank(rank: int, rendezvous: str, failed_path: str, packed: bool) -> None:
+    dist.init_process_group("gloo", init_method=rendezvous, rank=rank, world_size=2, timeout=timedelta(seconds=15))
+    try:
+        engine = object.__new__(NPUIPCTrainerWeightTransferEngine)
+        engine.client = HTTPVLLMWeightSyncClient(base_url="http://127.0.0.1:8000")
+        engine.is_sender = rank == 0
+        engine.packed = packed
+        engine.npu_uuid = engine.gpu_uuid = f"node-{rank}"
+        engine.packed_buffer_size_bytes = 16
+        engine.source = MagicMock()
+        engine.source.iter_full.return_value = iter([("weight", torch.zeros(4))])
+
+        def post(path, json=None):
+            assert rank == 0
+            if path == "update_weights":
+                payload = json["update_info"]
+                assert "ipc_handles_pickled" in payload
+                assert "ipc_handles" not in payload
+                if packed:
+                    assert payload["tensor_sizes"] == [16]
+            if path == failed_path:
+                raise HTTPError(f"500 {path}")
+
+        chunk = NPUPackedIpcChunk(
+            names=["weight"],
+            dtype_names=["float32"],
+            shapes=[[4]],
+            tensor_sizes=[16],
+            ipc_handle={engine.npu_uuid: (rank,)},
+        )
+        failure = (HTTPError, f"500 {failed_path}") if rank == 0 else (RuntimeError, f"sender failed {failed_path}")
+        with (
+            patch.object(engine.client, "_post", side_effect=post),
+            patch.object(torch, "npu", types.SimpleNamespace(synchronize=lambda: None), create=True),
+            patch(f"{_MODULE}.packed_npu_ipc_producer", return_value=iter([chunk])),
+            patch("vllm.distributed.weight_transfer.ipc_engine.reduce_tensor", return_value=(None, (rank,))),
+            pytest.raises(failure[0], match=failure[1]),
+        ):
+            engine.send_weights()
+        # Both ranks can still communicate after seeing the same failed request.
+        dist.barrier()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.skipif(not dist.is_gloo_available(), reason="Requires Gloo")
+@pytest.mark.parametrize(
+    ("failed_path", "packed"),
+    [
+        ("start_weight_update", True),
+        ("update_weights", True),
+        ("update_weights", False),
+        ("finish_weight_update", False),
+    ],
+)
+def test_native_http_failure_reaches_each_trainer_rank(tmp_path, failed_path, packed):
+    mp.spawn(_http_failure_rank, args=((tmp_path / "gloo").as_uri(), failed_path, packed), nprocs=2)
 
 
 @pytest.mark.parametrize("is_sender", [False, True])
