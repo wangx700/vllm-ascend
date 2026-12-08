@@ -41,6 +41,7 @@ def test_model_textgr_combines_final_weights_and_selects_norm(rows, enabled, exp
         _textgr_enabled=True,
         _textgr_gamma=normalized[0],
         _can_mix_textgr_nz=Mock(return_value=enabled),
+        _can_dispatch_compiled_textgr=Mock(return_value=False),
         config=SimpleNamespace(rms_norm_eps=1e-6, hc_lowrank=16),
         hc_count=4,
         use_combine=use_combine,
@@ -137,15 +138,13 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
         if isinstance(n, ast.Assign)
         and any(isinstance(t, ast.Name) and t.id == "_HC_DECOMPOSED_MAX_ROWS" for t in n.targets)
     )
-    scope_fn = next(n for n in parsed if isinstance(n, ast.FunctionDef) and n.name == "_hc_decomposed_scope_active")
     cls_node = next(n for n in parsed if isinstance(n, ast.ClassDef) and n.name == "AscendTextGatedResidual")
     scope = {
         "GatedResidual": object,
         "torch": torch,
         "_in_aclgraph_capture_or_warmup": lambda: capturing,
     }
-    exec(compile(ast.Module(body=[max_rows_assign], type_ignores=[]), str(path), "exec"), scope)
-    exec(compile(ast.Module(body=[scope_fn, cls_node], type_ignores=[]), str(path), "exec"), scope)
+    exec(compile(ast.Module(body=[max_rows_assign, cls_node], type_ignores=[]), str(path), "exec"), scope)
     cls = scope["AscendTextGatedResidual"]
     gamma = torch.ones((128,), dtype=torch.float32)
     module = SimpleNamespace(
@@ -156,3 +155,94 @@ def test_textgr_nz_gating_respects_graph_scope_and_max_rows(capturing, rows, exp
     )
     hidden = torch.ones((rows, 128), dtype=torch.bfloat16)
     assert cls._can_mix_textgr_nz(module, hidden) is expected
+
+
+@pytest.mark.parametrize(
+    ("previous_block", "padded", "with_gate"),
+    [(False, False, True), (True, False, True), (True, True, False)],
+)
+def test_compiled_textgr_dispatches_by_runtime_rows(previous_block, padded, with_gate):
+    path = Path(__file__).resolve().parents[3] / "vllm_ascend/models/qwen4_exp/hc_fused.py"
+    nodes = ast.parse(path.read_text(encoding="utf-8")).body
+    functions = {"_textgr_compiled_mix", "_textgr_compiled_mix_fake"}
+    selected = [
+        node
+        for node in nodes
+        if (isinstance(node, ast.FunctionDef) and node.name in functions)
+        or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "_HC_COMPILED_DECODE_MAX_ROWS" for t in node.targets)
+        )
+    ]
+
+    def combine(x, block, injection, hc_count):
+        values = block[:, None, :] * injection[:, :, None]
+        return x + F.pad(values.flatten(1), (0, 0, 0, x.shape[0] - block.shape[0]))
+
+    def fuse(x, block, injection, gamma, eps, hc_count):
+        combined = combine(x, block, injection, hc_count)
+        return combined, combined * 0.5
+
+    def mix(x, offset, has_gate):
+        return x[:, :32] + offset, x[:, :4].clone() if has_gate else None
+
+    norm = Mock(side_effect=lambda x, *args: x)
+    fused = Mock(side_effect=fuse)
+    unfused = Mock(side_effect=combine)
+    decomposed = Mock(side_effect=lambda x, down, up, rank, count, gate, **kwargs: mix(x, 2, gate))
+    stock = Mock(side_effect=lambda x, down, up, gate, *args: mix(x, 1, gate is not None))
+    scope = {
+        "torch": torch,
+        "_grouped_gemma_rmsnorm": norm,
+        "_hc_combine_final_norm": fused,
+        "combine_final": unfused,
+        "_textgr_decomposed_mix": decomposed,
+        "_textgr_cann_mix": stock,
+    }
+    exec(compile(ast.Module(body=selected, type_ignores=[]), str(path), "exec"), scope)
+    graphs = []
+
+    def backend(gm, _example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    library = torch.library.Library("textgr_runtime_test", "DEF")
+    op = scope["_textgr_compiled_mix"]
+    library.define("mix" + torch.library.infer_schema(op, mutates_args=()))
+    library.impl("mix", op, "CPU")
+    torch.library.register_fake("textgr_runtime_test::mix", scope["_textgr_compiled_mix_fake"], lib=library)
+    dispatch = torch.ops.textgr_runtime_test.mix
+    down = torch.ones((16, 128), dtype=torch.bfloat16)
+    up = torch.ones((128, 16), dtype=torch.bfloat16)
+    gate = torch.ones((4, 128), dtype=torch.bfloat16) if with_gate else None
+    gamma = torch.ones(128)
+
+    def forward(x):
+        previous = x[:-1] if padded else x
+        block = previous[:, :32] if previous_block else None
+        injection = previous[:, :4] if previous_block else None
+        return dispatch(x, down, up, gate, down, up, gamma, 1e-6, 4, block, injection)
+
+    compiled = torch.compile(forward, backend=backend, dynamic=True, fullgraph=True)
+    for rows in [32, 8]:
+        x = torch.ones((rows, 128), dtype=torch.bfloat16)
+        combined, mixed, injection = compiled(x)
+        expected_residual = x.clone()
+        if previous_block:
+            updated_rows = rows - int(padded)
+            expected_residual[:updated_rows] += 1
+            torch.testing.assert_close(combined, expected_residual)
+        else:
+            assert combined.shape == (0,)
+        expected_mix = expected_residual[:, :32]
+        if rows == 8 and previous_block and not padded:
+            expected_mix = expected_mix * 0.5
+        torch.testing.assert_close(mixed, expected_mix + (1 if rows == 32 else 2))
+        assert injection.shape == ((rows, 4) if with_gate else (0,))
+    assert len(graphs) == 1
+    assert stock.call_count == 1
+    fused_expected = previous_block and not padded
+    assert fused.call_count == int(fused_expected)
+    assert unfused.call_count == 2 * int(previous_block) - int(fused_expected)
+    assert norm.call_count == int(not fused_expected)
+    assert decomposed.call_count == 1

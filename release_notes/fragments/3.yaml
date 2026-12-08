@@ -1,0 +1,7 @@
+pr: 3
+entries:
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B BF16 serves small decode batches faster on Atlas A3.
+      Output throughput increased by 5.04% in a matched 32K-input,
+      4K-output multimodal workload.
