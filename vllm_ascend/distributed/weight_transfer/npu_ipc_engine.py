@@ -5,7 +5,7 @@
 import os
 import socket
 from dataclasses import asdict, dataclass
-from functools import lru_cache
+from functools import lru_cache, partial
 from typing import TYPE_CHECKING, Any, ClassVar
 
 import torch
@@ -23,12 +23,15 @@ from vllm.distributed.weight_transfer.ipc_engine import (
 from vllm_ascend.distributed.weight_transfer.packed_tensor import (
     DEFAULT_PACKED_BUFFER_SIZE_BYTES,
     NPUPackedBufferImporter,
+    NPUPackedIpcChunk,
     packed_npu_ipc_consumer,
     packed_npu_ipc_producer,
 )
 from vllm_ascend.utils import vllm_version_is
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.config import VllmConfig
     from vllm.config.weight_transfer import WeightTransferConfig
     from vllm.distributed.weight_transfer.base import (
@@ -228,9 +231,8 @@ class NPUIPCWeightTransferEngine(IPCWeightTransferEngine):
 class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
     """Trainer-side NPU IPC weight transfer engine.
 
-    Inherits the handshake, send lifecycle, unpacked sender and payload
-    construction. Only CUDA-specific initialization, collectives, packing
-    and cleanup need NPU implementations.
+    Uses the upstream handshake and unpacked payload. All trainer ranks
+    observe the sender's request result before continuing the transfer.
     """
 
     init_info_cls = NPUIPCTrainerInitInfo
@@ -298,6 +300,57 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             torch.distributed.barrier()
         torch.npu.synchronize()
 
+    def _call_sender(self, request: str, call: "Callable[[], None]") -> None:
+        error = None
+        if self.is_sender:
+            try:
+                call()
+            except Exception as exc:
+                error = exc
+
+        # Rank 0 owns the client. Share its result before any rank starts
+        # the next collective or reuses the packed buffer.
+        failed = [error is not None]
+        if torch.distributed.is_initialized() and torch.distributed.get_world_size() > 1:
+            torch.distributed.broadcast_object_list(failed, src=0)
+        if error is not None:
+            raise error
+        if failed[0]:
+            raise RuntimeError(f"NPU IPC sender failed {request}; see trainer rank 0")
+
+    def send_weights(self) -> None:
+        assert self.source is not None
+        self._call_sender("start_weight_update", self.client.start_weight_update)
+        # Keep the unpacked IPC storage alive until the workers finish reloading.
+        weight_refs = self._send(self.source)
+        self._call_sender("finish_weight_update", self.client.finish_weight_update)
+        self._post_send_sync()
+        del weight_refs
+
+    def _do_send(
+        self,
+        names: list[str],
+        dtype_names: list[str],
+        shapes: list[list[int]],
+        ipc_handles: list[dict[str, tuple]] | dict[str, tuple],
+        chunk_capacity: int | None = None,
+        last: bool = False,
+    ) -> None:
+        self._call_sender(
+            "update_weights",
+            partial(super()._do_send, names, dtype_names, shapes, ipc_handles, chunk_capacity, last),
+        )
+
+    def _send_packed_chunk(self, chunk: NPUPackedIpcChunk, ipc_handle: dict[str, tuple]) -> None:
+        update_info = NPUIPCWeightTransferUpdateInfo(
+            names=chunk.names,
+            dtype_names=chunk.dtype_names,
+            shapes=chunk.shapes,
+            ipc_handles=ipc_handle,
+            tensor_sizes=chunk.tensor_sizes,
+        )
+        self.client.update_weights(asdict(update_info))
+
     def _send_packed(self, source: "WeightSource") -> None:
         """Send weights in bounded-memory chunks (packed mode)."""
         # Both supported versions drive the WeightSource iter_full protocol.
@@ -309,15 +362,7 @@ class NPUIPCTrainerWeightTransferEngine(IPCTrainerWeightTransferEngine):
             buffer_size_bytes=self.packed_buffer_size_bytes,
         ):
             ipc_handle = self._all_gather_and_merge_handles([chunk.ipc_handle])[0]
-            if self.is_sender:
-                update_info = NPUIPCWeightTransferUpdateInfo(
-                    names=chunk.names,
-                    dtype_names=chunk.dtype_names,
-                    shapes=chunk.shapes,
-                    ipc_handles=ipc_handle,
-                    tensor_sizes=chunk.tensor_sizes,
-                )
-                self.client.update_weights(asdict(update_info))
+            self._call_sender("update_weights", partial(self._send_packed_chunk, chunk, ipc_handle))
             # Per-chunk barrier: the producer reuses a single IPC buffer
             # across chunks. Without syncing every rank here, non-sender
             # ranks race ahead and overwrite their buffer while their
