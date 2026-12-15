@@ -1,0 +1,9 @@
+pr: 4
+entries:
+  - category: bugfix
+    text: >-
+      Fixed Qwen4 history token reads for per-layer N-gram embeddings on Atlas A3.
+  - category: performance
+    text: >-
+      Qwen4-35B-A3B BF16 output throughput on Atlas A3 improved by 5.04%
+      in the fixed 32K-input, 4K-output multimodal evaluation.
