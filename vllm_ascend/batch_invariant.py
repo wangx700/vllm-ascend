@@ -17,6 +17,14 @@
 # This file is a part of the vllm-ascend project.
 #
 import os
+import sys
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import cache, wraps
+from importlib import import_module
+from inspect import Parameter, signature
+from pkgutil import resolve_name
+from types import FunctionType, ModuleType
 
 import torch
 import torch_npu
@@ -221,8 +229,227 @@ def init_batch_invariance():
             )
             override_envs_for_invariance()
             enable_batch_invariant_mode()
+            _install_interface_bindings()
         else:
             logger.warning(
                 "Batch-invariant mode requested but Triton or AscendC batch-invariant "
                 "ops is not available.skipping batch-invariant initialization."
             )
+
+
+def _install_interface_bindings():
+    from vllm.config import get_current_vllm_config_or_none
+
+    if get_current_vllm_config_or_none() is not None:
+        install_worker_bindings().verify()
+
+
+@dataclass(frozen=True)
+class BatchInvariantReplacement:
+    """A consumer attribute, its replacement and optional native identity checks."""
+
+    target: str | tuple[str, ...]
+    name: str
+    impl: Callable
+    expected: str | None = None
+    factory: bool = False
+    aliases: bool = False
+    optional: bool = False
+    contract: type | None = None
+
+    def owners(self):
+        paths = self.target if isinstance(self.target, tuple) else (self.target,)
+        owners = tuple(resolve_name(path) for path in paths)
+        if not self.aliases:
+            return owners
+        # Only already-imported Ascend aliases of the *same* function need updating.
+        # Later from-imports see the replacement on the original owner.
+        original = vars(owners[0])[self.name]
+        aliases = (
+            module
+            for path, module in sys.modules.copy().items()
+            if path.startswith("vllm_ascend.")
+            and isinstance(module, ModuleType)
+            and vars(module).get(self.name) is original
+        )
+        return tuple(dict.fromkeys((*owners, *aliases)))
+
+
+def use_batch_invariant_impl(
+    target: str | tuple[str, ...],
+    name: str,
+    *,
+    expected: str | None = None,
+    factory: bool = False,
+    aliases: bool = False,
+    optional: bool = False,
+):
+    """Declare the actual consumer path without resolving or mutating it on import."""
+
+    def declare(impl):
+        if "__batch_invariant_binding__" in vars(impl):
+            raise ValueError(f"Duplicate batch-invariant declaration for {name}")
+        impl.__batch_invariant_binding__ = BatchInvariantReplacement(
+            target, name, impl, expected=expected, factory=factory, aliases=aliases, optional=optional
+        )
+        return impl
+
+    return declare
+
+
+def _declarations(providers):
+    for path in providers:
+        provider = import_module(path)
+        for value in vars(provider).values():
+            if isinstance(value, BatchInvariantReplacement):
+                yield value
+            elif isinstance(value, (FunctionType, type)) and value.__module__ == path:
+                # Inherited declarations and imports from other providers do not opt in.
+                declaration = vars(value).get("__batch_invariant_binding__")
+                if declaration is not None:
+                    yield declaration
+
+
+@cache
+def _install_deferred(module, providers):
+    group = BatchInvariantBindings.collect(*_declarations(providers))
+    group.install()
+    return group
+
+
+def _lazy_export(package, module_name, providers):
+    def wrap(original):
+        @wraps(original)
+        def resolve(name):
+            result = original(name)
+            # Native exports publish the default aliases during import. The
+            # public class has not been returned to the layer constructor yet.
+            if (module := sys.modules.get(module_name)) is not None:
+                _install_deferred(module, providers).verify()
+            return result
+
+        return resolve
+
+    return BatchInvariantReplacement(package, "__getattr__", wrap, factory=True)
+
+
+@cache
+def install_worker_bindings():
+    """Install startup interfaces once. Never load an optional decoder to inspect it."""
+    from vllm_ascend.ops.batch_invariant import worker_providers
+
+    providers, deferred = worker_providers()
+    declarations = list(_declarations(providers))
+    for module_name, paths in deferred.items():
+        package, _, _ = module_name.rpartition(".")
+        declarations.append(_lazy_export(package, module_name, paths))
+    group = BatchInvariantBindings.collect(*declarations)
+    # Forked workers may already have the native module and its public aliases.
+    for module_name, paths in deferred.items():
+        if (module := sys.modules.get(module_name)) is not None:
+            _install_deferred(module, paths).verify()
+    group.install()
+    return group
+
+
+class BatchInvariantBindings:
+    """Validate a group before publishing any of its consumer attributes."""
+
+    def __init__(self, expected, *, class_contracts=None):
+        self._class_contracts = class_contracts or {}
+        self._expected = dict(expected)
+        self._pending = {}
+
+    @classmethod
+    def collect(cls, *declarations):
+        expected = {}
+        contracts = {}
+        pending = []
+        for declaration in declarations:
+            owners = declaration.owners()
+            name = declaration.name
+            if declaration.optional and all(name not in vars(owner) for owner in owners):
+                continue
+            for owner in owners:
+                key = (owner, name)
+                if key in expected:
+                    raise ValueError(f"Duplicate batch-invariant binding for {name}")
+                if name not in vars(owner):
+                    raise AttributeError(f"Missing batch-invariant target {name}")
+                expected[key] = resolve_name(declaration.expected) if declaration.expected else vars(owner)[name]
+                if declaration.contract is not None:
+                    contracts[key] = declaration.contract
+            pending.append((owners, declaration))
+        group = cls(expected, class_contracts=contracts)
+        for owners, declaration in pending:
+            group.bind(owners, declaration.name, declaration.impl, factory=declaration.factory)
+        return group
+
+    def bind(self, owner, name, impl, *, factory=False):
+        """Bind one implementation to a consumer or to aliases of the same original."""
+        owners = owner if isinstance(owner, tuple) else (owner,)
+        if not owners or len(set(owners)) != len(owners):
+            raise ValueError(f"Missing or duplicate batch-invariant consumer for {name}")
+        keys = [(consumer, name) for consumer in owners]
+        for key in keys:
+            if key not in self._expected or key in self._pending:
+                raise ValueError(f"Unexpected or duplicate batch-invariant binding for {name}")
+            if vars(key[0]).get(name) is not self._expected[key]:
+                raise RuntimeError(f"Conflicting batch-invariant target {name}")
+
+        original = self._expected[keys[0]]
+        if any(self._expected[key] is not original for key in keys):
+            raise RuntimeError(f"Conflicting batch-invariant aliases for {name}")
+        if isinstance(original, (classmethod, staticmethod)) or not callable(original):
+            raise TypeError(f"Unsupported batch-invariant target {name}")
+        # Evaluate a factory once for all aliases. Never call a direct kernel or construct a layer here.
+        candidate = impl(original) if factory else impl
+        for key in keys:
+            contract = self._class_contracts.get(key, original)
+            if key in self._class_contracts and not (isinstance(original, type) and issubclass(original, contract)):
+                raise TypeError(f"Incompatible native class for {name}")
+            _check_binding(name, contract, candidate)
+        self._pending.update(dict.fromkeys(keys, candidate))
+
+    def verify(self):
+        for (owner, name), candidate in self._pending.items():
+            if vars(owner).get(name) is not candidate:
+                raise RuntimeError(f"Batch-invariant target {name} was replaced after installation")
+
+    def install(self):
+        """Validate the whole group first, then publish in the worker's startup thread."""
+        if self._expected.keys() != self._pending.keys():
+            missing = sorted(name for _, name in self._expected.keys() - self._pending.keys())
+            raise ValueError(f"Missing batch-invariant bindings {missing}")
+        for (owner, name), original in self._expected.items():
+            if vars(owner).get(name) is not original:
+                raise RuntimeError(f"Conflicting batch-invariant target {name}")
+        written = []
+        try:
+            for (owner, name), candidate in self._pending.items():
+                setattr(owner, name, candidate)
+                written.append((owner, name))
+        except BaseException:
+            for owner, name in reversed(written):
+                if vars(owner).get(name) is self._pending[owner, name]:
+                    setattr(owner, name, self._expected[owner, name])
+            raise
+
+
+def _check_binding(name, native, impl):
+    """Check layer identity or the public Python call contract at binding time."""
+    if isinstance(native, type):
+        if not isinstance(impl, type) or not issubclass(impl, native):
+            raise TypeError(f"{name} requires a subclass of {native.__name__}")
+        return
+    original = signature(native).parameters
+    replacement = signature(impl).parameters
+    expected = [(p.name, p.kind, p.default) for p in original.values()]
+    # Internal tuning options may add optional keyword-only arguments.
+    actual = [
+        (p.name, p.kind, p.default)
+        for p in replacement.values()
+        if p.name in original or p.kind != Parameter.KEYWORD_ONLY or p.default is Parameter.empty
+    ]
+    if actual != expected:
+        raise TypeError(f"Incompatible batch-invariant call signature for {name}")
